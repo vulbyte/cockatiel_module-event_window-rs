@@ -1,0 +1,41 @@
+{
+  "authority": 0,
+  "autostart": true,
+  "binary": {
+    "linux": {
+      "aarch64": "target/release/event_window_rs",
+      "arm": "target/release/event_window_rs",
+      "x86_64": "target/release/event_window_rs"
+    },
+    "macos": {
+      "aarch64": "target/release/event_window_rs",
+      "arm": "target/release/event_window_rs",
+      "x86_64": "target/release/event_window_rs"
+    },
+    "windows": {
+      "aarch64": "target/release/event_window_rs.exe",
+      "arm": "target/release/event_window_rs.exe",
+      "x86_64": "target/release/event_window_rs.exe"
+    }
+  },
+  "build_command": "cargo",
+  "build_flags": [
+    "build",
+    "--release"
+  ],
+  "capabilities": "connection",
+  "command_flags": [
+    "run",
+    "--release"
+  ],
+  "credentials": [],
+  "description": "generic event window browser overlay for OBS (browser source)",
+  "launch_command": "cargo",
+  "min_rank": 0,
+  "name": "event-window",
+  "permissions": [],
+  "price": 0,
+  "root_file": "./src/main.rs",
+  "terminal": false,
+  "version": "0.1.0"
+}

@@ -1,0 +1,14 @@
+{
+  "listen_ip": "127.0.0.1",
+  "listen_port": 9741,
+  "event_stale_secs": 180,
+  "cycle_secs": 8,
+  "max_events": 20,
+  "reconnect_base_secs": 1,
+  "reconnect_max_secs": 30,
+  "theme_mode": "dark",
+  "theme": "default",
+  "font_scale": 1.0,
+  "vote_bar_color_a": "#00ffff",
+  "vote_bar_color_b": "#006464"
+}

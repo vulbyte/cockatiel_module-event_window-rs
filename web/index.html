@@ -1,0 +1,1449 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>cockatiel event window</title>
+  <link rel="stylesheet" href="../../cockatiel_module-web_chat-rs/web/assets/fonts/fonts.css">
+  <link rel="stylesheet" href="style.css">
+  <link id="ew-theme-link" rel="stylesheet" href="themes/default.css">
+  <link id="ew-theme-ui-link" rel="stylesheet" href="themes-ui/default.css">
+</head>
+<body>
+  <div id="ew-status" hidden><span id="ew-status-dot"></span><span id="ew-status-text"></span></div>
+  <div id="stage">
+    <div id="card-host"></div>
+  </div>
+
+<script>
+(function () {
+  "use strict";
+
+  const DEFAULT_PORT = 9741;
+  const STATES = ["active", "paused", "closed", "resolved", "cancelled", "expired", "error"];
+  const SLUG_RE = /^[A-Za-z0-9_-]+$/;
+  const params = new URLSearchParams(window.location.search);
+  const portParam = parseInt(params.get("port") || "", 10);
+  const PORT = (portParam > 0 && portParam <= 65535) ? portParam : DEFAULT_PORT;
+  const HOST = params.get("host") || "127.0.0.1";
+  const WS_URL = "ws://" + HOST + ":" + PORT + "/";
+  const queryTheme = params.get("theme");
+  const queryMode = params.get("mode") || params.get("theme_mode");
+  const queryFontScale = params.get("font_scale");
+
+  const DEFAULTS = {
+    event_stale_secs: 180,
+    cycle_secs: 8,
+    max_events: 20,
+    theme: "default",
+    theme_mode: "dark",
+    font_scale: 1.0,
+    vote_bar_color_a: "#00ffff",
+    vote_bar_color_b: "#006464"
+  };
+  const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+
+  let config = Object.assign({}, DEFAULTS);
+  let staleMs = config.event_stale_secs * 1000;
+  let cycleMs = config.cycle_secs * 1000;
+
+  const statusEl = document.getElementById("ew-status");
+  const statusText = document.getElementById("ew-status-text");
+  const themeLink = document.getElementById("ew-theme-link");
+  const themeUiLink = document.getElementById("ew-theme-ui-link");
+  const host = document.getElementById("card-host");
+
+  /** @type {Map<string, object>} */
+  const eventMap = new Map();
+  let currentKey = null;
+  let currentCard = null;
+  let renderedSig = null;
+  let currentCounter = "";
+  let lastSwitchAt = Date.now();
+  let ws = null;
+  let reconnectDelay = 500;
+  let reconnectTimer = null;
+
+  function clampInt(value, fallback, min, max) {
+    const n = Number(value);
+    if (!isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, Math.round(n)));
+  }
+
+  function clampFloat(value, fallback, min, max) {
+    const n = Number(value);
+    if (!isFinite(n) || n <= 0) return fallback;
+    return Math.min(max, Math.max(min, n));
+  }
+
+  function sanitizeSlug(value) {
+    if (typeof value !== "string") return "default";
+    let stem = value.trim();
+    if (stem.slice(-4).toLowerCase() === ".css") stem = stem.slice(0, -4);
+    if (!stem || stem.length > 64 || !SLUG_RE.test(stem)) return "default";
+    return stem;
+  }
+
+  function normalizeMode(value) {
+    return String(value || "").trim().toLowerCase() === "light" ? "light" : "dark";
+  }
+
+  function applyTheme(slug) {
+    const safe = sanitizeSlug(slug);
+    if (themeLink) themeLink.href = "themes/" + safe + ".css";
+    if (themeUiLink) themeUiLink.href = "themes-ui/" + safe + ".css";
+    document.documentElement.dataset.theme = safe;
+    return safe;
+  }
+
+  function applyMode(mode) {
+    const safe = normalizeMode(mode);
+    document.documentElement.dataset.mode = safe;
+    return safe;
+  }
+
+  function applyFontScale(scale) {
+    const s = clampFloat(scale, 1.0, 0.5, 3.0);
+    document.documentElement.style.fontSize = (s * 100) + "%";
+    return s;
+  }
+
+  function sanitizeColor(value, fallback) {
+    if (typeof value !== "string") return fallback;
+    const s = value.trim();
+    return HEX_COLOR_RE.test(s) ? s : fallback;
+  }
+
+  function applyVoteColors() {
+    document.documentElement.style.setProperty("--ew-vote-a", config.vote_bar_color_a);
+    document.documentElement.style.setProperty("--ew-vote-b", config.vote_bar_color_b);
+  }
+
+  function applyConfig(cfg) {
+    if (!cfg || typeof cfg !== "object") cfg = {};
+    if (cfg.event_stale_secs !== undefined) config.event_stale_secs = clampInt(cfg.event_stale_secs, DEFAULTS.event_stale_secs, 1, 86400);
+    if (cfg.cycle_secs !== undefined) config.cycle_secs = clampInt(cfg.cycle_secs, DEFAULTS.cycle_secs, 1, 3600);
+    if (cfg.max_events !== undefined) config.max_events = clampInt(cfg.max_events, DEFAULTS.max_events, 1, 500);
+    if (cfg.theme !== undefined) config.theme = sanitizeSlug(cfg.theme);
+    if (cfg.theme_mode === "light" || cfg.theme_mode === "dark") config.theme_mode = cfg.theme_mode;
+    if (cfg.font_scale !== undefined) config.font_scale = clampFloat(cfg.font_scale, DEFAULTS.font_scale, 0.5, 3.0);
+    config.vote_bar_color_a = sanitizeColor(cfg.vote_bar_color_a, DEFAULTS.vote_bar_color_a);
+    config.vote_bar_color_b = sanitizeColor(cfg.vote_bar_color_b, DEFAULTS.vote_bar_color_b);
+    if (queryTheme !== null) config.theme = sanitizeSlug(queryTheme);
+    if (queryMode !== null) config.theme_mode = normalizeMode(queryMode);
+    if (queryFontScale !== null) config.font_scale = clampFloat(queryFontScale, DEFAULTS.font_scale, 0.5, 3.0);
+    staleMs = config.event_stale_secs * 1000;
+    cycleMs = config.cycle_secs * 1000;
+    applyTheme(config.theme);
+    applyMode(config.theme_mode);
+    applyFontScale(config.font_scale);
+    applyVoteColors();
+  }
+
+  function setStatus(connected, detail) {
+    statusEl.hidden = !!connected;
+    statusEl.className = connected ? "" : "disconnected";
+    statusText.textContent = detail || (connected ? "connected" : "disconnected");
+  }
+
+  function keyOf(ev) {
+    return ev.source + "\u0000" + ev.event_id;
+  }
+
+  function hashString(str) {
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  }
+
+  function normalizeEvent(ev) {
+    const state = STATES.indexOf(ev.state) !== -1 ? ev.state : "error";
+    return {
+      event_id: String(ev.event_id || ""),
+      source: String(ev.source || ""),
+      source_instance_uuid7: String(ev.source_instance_uuid7 || ""),
+      revision: Number(ev.revision) || 0,
+      state: state,
+      priority: Number(ev.priority) || 0,
+      title: String(ev.title || ""),
+      markdown: String(ev.markdown || ""),
+      blocks: Array.isArray(ev.blocks) ? ev.blocks : [],
+      schema_version: Number(ev.schema_version) || 0,
+      removed: !!ev.removed,
+      received_at_ms: Number.isFinite(Number(ev.received_at_ms)) ? Number(ev.received_at_ms) : Date.now()
+    };
+  }
+
+  function eventSignature(ev) {
+    return JSON.stringify([ev.event_id, ev.source, ev.source_instance_uuid7, ev.revision, ev.state, ev.priority, ev.title, ev.markdown, ev.blocks]);
+  }
+
+  /* ── Safe markdown ─────────────────────────────────────────────── */
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+
+  function safeHttpUrl(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return null;
+    try {
+      const u = new URL(s);
+      if (u.protocol === "http:" || u.protocol === "https:") return u.href;
+    } catch (e) { /* invalid */ }
+    return null;
+  }
+
+  function renderInline(raw) {
+    let s = String(raw).replace(/\r/g, "").replace(/[\u0000\u0001]/g, "");
+    const tokens = [];
+    function put(html) {
+      const token = "\u0001" + tokens.length + "\u0001";
+      tokens.push(html);
+      return token;
+    }
+    s = s.replace(/`([^`]+)`/g, function (_, code) {
+      return put("<code>" + escapeHtml(code) + "</code>");
+    });
+    s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, function (_, text, url) {
+      const href = safeHttpUrl(url);
+      if (!href) return put(escapeHtml(text));
+      return put('<a href="' + escapeHtml(href) + '" target="_blank" rel="noopener noreferrer nofollow">' + escapeHtml(text) + "</a>");
+    });
+    s = escapeHtml(s);
+    s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/__([^_]+)__/g, "<strong>$1</strong>");
+    s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+    s = s.replace(/(^|[^_])_([^_\n]+)_/g, "$1<em>$2</em>");
+    s = s.replace(/\u0001(\d+)\u0001/g, function (_, i) {
+      return tokens[Number(i)] || "";
+    });
+    return s;
+  }
+
+  function renderMarkdown(src) {
+    const lines = String(src || "").replace(/\r\n?/g, "\n").split("\n");
+    let html = "";
+    let para = [];
+    let list = [];
+    function flushPara() {
+      if (!para.length) return;
+      html += "<p>" + para.map(renderInline).join("<br>") + "</p>";
+      para = [];
+    }
+    function flushList() {
+      if (!list.length) return;
+      html += "<ul>" + list.map(function (item) {
+        return "<li>" + renderInline(item) + "</li>";
+      }).join("") + "</ul>";
+      list = [];
+    }
+    lines.forEach(function (line) {
+      const itemMatch = line.match(/^\s*[-*]\s+(.*)$/);
+      if (itemMatch) {
+        flushPara();
+        list.push(itemMatch[1]);
+        return;
+      }
+      if (line.trim() === "") {
+        flushPara();
+        flushList();
+        return;
+      }
+      flushList();
+      para.push(line);
+    });
+    flushPara();
+    flushList();
+    return html;
+  }
+
+  /* ── Blocks ────────────────────────────────────────────────────── */
+
+  function makeEl(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function formatNumber(v) {
+    const n = Number(v);
+    if (!isFinite(n)) return "";
+    if (Math.floor(n) === n) return String(n);
+    return String(Math.round(n * 100) / 100);
+  }
+
+  function numericValue(v) {
+    const n = Number(v);
+    return isFinite(n) && n > 0 ? n : 0;
+  }
+
+  function renderBadge(block) {
+    const label = block.label !== undefined ? block.label : block.text;
+    if (label === undefined || label === null || String(label).trim() === "") return null;
+    return makeEl("span", "ew-badge", label);
+  }
+
+  function isPlainObject(v) {
+    return !!v && typeof v === "object" && !Array.isArray(v);
+  }
+
+  function finiteNumber(v) {
+    if (v === null || v === undefined || v === "" || typeof v === "boolean") return null;
+    const n = Number(v);
+    return isFinite(n) ? n : null;
+  }
+
+  function renderBar(block) {
+    const wrap = makeEl("div", "ew-block ew-bar");
+    if (block.label) wrap.appendChild(makeEl("div", "ew-block-label", block.label));
+    if (block.hidden === true) {
+      wrap.classList.add("ew-bar-is-hidden");
+      const hiddenTrack = makeEl("div", "ew-bar-track ew-bar-hidden");
+      hiddenTrack.appendChild(makeEl("span", "ew-bar-hidden-mark", "?"));
+      wrap.appendChild(hiddenTrack);
+      return wrap;
+    }
+    const segments = (Array.isArray(block.segments) ? block.segments : []).filter(function (s) {
+      return s && typeof s === "object";
+    });
+    if (!segments.length) return null;
+    if (segments.length === 2) wrap.classList.add("ew-bar-versus");
+    const values = segments.map(function (s) { return numericValue(s.value); });
+    const sum = values.reduce(function (a, b) { return a + b; }, 0);
+    const totalRaw = Number(block.total);
+    const total = isFinite(totalRaw) && totalRaw > 0 ? totalRaw : sum;
+    const track = makeEl("div", "ew-bar-track");
+    segments.forEach(function (seg, i) {
+      const part = makeEl("div", "ew-bar-seg ew-bar-seg-" + i);
+      part.style.setProperty("--ew-delay", (i * 0.08) + "s");
+      const pct = total > 0 ? Math.max(0, Math.min(100, (values[i] / total) * 100)) : 0;
+      part.style.width = pct + "%";
+      track.appendChild(part);
+    });
+    wrap.appendChild(track);
+    const labels = makeEl("div", "ew-bar-labels");
+    segments.forEach(function (seg, i) {
+      const row = makeEl("div", "ew-bar-label-row");
+      row.style.setProperty("--ew-delay", (i * 0.06) + "s");
+      row.appendChild(makeEl("span", "ew-bar-label", seg.label !== undefined && seg.label !== null ? seg.label : ("#" + (i + 1))));
+      row.appendChild(makeEl("span", "ew-bar-value", formatNumber(seg.value)));
+      labels.appendChild(row);
+    });
+    wrap.appendChild(labels);
+    return wrap;
+  }
+
+  function renderBarList(block) {
+    const items = (Array.isArray(block.items) ? block.items : []).filter(function (it) {
+      return it && typeof it === "object";
+    });
+    if (!items.length) return null;
+    const wrap = makeEl("div", "ew-block ew-bar-list");
+    if (block.label) wrap.appendChild(makeEl("div", "ew-block-label", block.label));
+    const hideAll = block.hidden === true;
+    const values = items.map(function (it) { return hideAll || it.hidden === true ? 0 : numericValue(it.value); });
+    const max = values.reduce(function (a, b) { return Math.max(a, b); }, 0);
+    items.forEach(function (it, i) {
+      const hidden = hideAll || it.hidden === true;
+      const row = makeEl("div", "ew-bar-list-row ew-opt-" + (i % 6));
+      row.style.setProperty("--ew-delay", (i * 0.07) + "s");
+      if (hidden) row.classList.add("mystery");
+      row.appendChild(makeEl("span", "ew-bar-list-label", it.label !== undefined && it.label !== null ? it.label : ("#" + (i + 1))));
+      const track = makeEl("div", "ew-bar-track");
+      const fill = makeEl("div", "ew-bar-fill");
+      if (hidden) {
+        fill.style.width = (100 / items.length) + "%";
+        fill.classList.add("neutral");
+      } else {
+        fill.style.width = (max > 0 ? Math.max(0, Math.min(100, (values[i] / max) * 100)) : 0) + "%";
+      }
+      track.appendChild(fill);
+      row.appendChild(track);
+      const val = makeEl("span", "ew-bar-list-value", hidden ? "?" : formatNumber(it.value));
+      if (hidden) val.title = "hidden";
+      row.appendChild(val);
+      wrap.appendChild(row);
+    });
+    return wrap;
+  }
+
+  function applyTimerNode(node, ends, now) {
+    const endedText = node.dataset.endedText;
+    if (ends <= now) {
+      node.textContent = endedText || formatRemaining(ends, now);
+      node.classList.add("expired");
+      node.classList.remove("urgent");
+    } else {
+      node.textContent = formatRemaining(ends, now);
+      node.classList.remove("expired");
+      node.classList.toggle("urgent", ends - now <= 10000);
+    }
+  }
+
+  function renderCountdown(block) {
+    const ends = Number(block.ends_at_ms);
+    if (!isFinite(ends)) return null;
+    const wrap = makeEl("div", "ew-block ew-countdown");
+    if (block.label) wrap.appendChild(makeEl("span", "ew-countdown-label", block.label));
+    const time = makeEl("span", "ew-countdown-time");
+    time.dataset.ends = String(ends);
+    applyTimerNode(time, ends, Date.now());
+    wrap.appendChild(time);
+    return wrap;
+  }
+
+  function formatRemaining(endsAtMs, nowMs) {
+    const remaining = Math.max(0, Math.ceil((endsAtMs - nowMs) / 1000));
+    const h = Math.floor(remaining / 3600);
+    const m = Math.floor((remaining % 3600) / 60);
+    const s = remaining % 60;
+    const ss = s < 10 ? "0" + s : String(s);
+    if (h > 0) {
+      const mm = m < 10 ? "0" + m : String(m);
+      return h + ":" + mm + ":" + ss;
+    }
+    return m + ":" + ss;
+  }
+
+  function formatCoarseDuration(seconds) {
+    const total = Math.max(0, Math.ceil(seconds));
+    if (total >= 3600) return Math.floor(total / 3600) + "hr";
+    if (total >= 60) return Math.floor(total / 60) + "min";
+    return total + "sec";
+  }
+
+  function formatPercent(part, total) {
+    if (!(total > 0) || !(part > 0)) return "0%";
+    const p = Math.max(0, Math.min(100, (part / total) * 100));
+    const rounded = Math.round(p * 10) / 10;
+    return (Math.floor(rounded) === rounded ? String(rounded) : rounded.toFixed(1)) + "%";
+  }
+
+  function renderList(block) {
+    const items = Array.isArray(block.items) ? block.items : [];
+    if (!items.length) return null;
+    const ul = makeEl("ul", "ew-block ew-list");
+    items.forEach(function (item) {
+      const li = document.createElement("li");
+      if (item && typeof item === "object") {
+        const text = item.text !== undefined ? item.text : (item.label !== undefined ? item.label : item.name);
+        li.appendChild(makeEl("span", "ew-list-text", text !== undefined ? text : ""));
+        if (item.value !== undefined && item.value !== null) {
+          li.appendChild(makeEl("span", "ew-list-value", item.value));
+        }
+      } else {
+        li.textContent = item === undefined || item === null ? "" : String(item);
+      }
+      ul.appendChild(li);
+    });
+    return ul;
+  }
+
+  function renderKeyValue(block) {
+    const items = (Array.isArray(block.items) ? block.items : []).filter(function (it) {
+      return it && typeof it === "object";
+    });
+    if (!items.length) return null;
+    const dl = makeEl("dl", "ew-block ew-key-value");
+    items.forEach(function (it) {
+      const row = makeEl("div", "ew-kv-row");
+      row.appendChild(makeEl("dt", "ew-kv-key", it.key !== undefined ? it.key : it.label !== undefined ? it.label : ""));
+      row.appendChild(makeEl("dd", "ew-kv-value", it.value !== undefined ? it.value : ""));
+      dl.appendChild(row);
+    });
+    return dl;
+  }
+
+  function renderImage(block) {
+    const url = safeHttpUrl(block.url);
+    if (!url) return null;
+    const figure = makeEl("figure", "ew-block ew-image");
+    const img = document.createElement("img");
+    img.src = url;
+    img.alt = String(block.alt || block.label || "event image");
+    img.loading = "lazy";
+    img.referrerPolicy = "no-referrer";
+    img.addEventListener("error", function () { figure.remove(); });
+    figure.appendChild(img);
+    const caption = block.caption || block.label;
+    if (caption) figure.appendChild(makeEl("figcaption", "ew-image-caption", caption));
+    return figure;
+  }
+
+  function renderBlock(block) {
+    if (!block || typeof block !== "object") return null;
+    switch (block.type) {
+      case "badge": return renderBadge(block);
+      case "bar": return renderBar(block);
+      case "bar_list": return renderBarList(block);
+      case "countdown": return renderCountdown(block);
+      case "list": return renderList(block);
+      case "key_value": return renderKeyValue(block);
+      case "image": return renderImage(block);
+      default: return null;
+    }
+  }
+
+  /* ── Prediction HUD ────────────────────────────────────────────── */
+
+  function labelText(value, fallback) {
+    if (value === undefined || value === null) return fallback;
+    if (typeof value === "object") return fallback;
+    const s = String(value).trim();
+    return s || fallback;
+  }
+
+  function collectFallbackOptions(blocks) {
+    if (!Array.isArray(blocks)) return { options: [], hidden: false };
+    for (let i = 0; i < blocks.length; i++) {
+      const b = blocks[i];
+      if (!isPlainObject(b)) continue;
+      if (b.type === "bar" && Array.isArray(b.segments) && b.segments.length) {
+        const segs = b.segments.filter(isPlainObject);
+        if (segs.length) {
+          return {
+            hidden: b.hidden === true,
+            options: segs.map(function (s, idx) {
+              return { label: s.label, value: b.hidden === true ? null : s.value, hidden: b.hidden === true };
+            })
+          };
+        }
+      }
+      if (b.type === "bar_list" && Array.isArray(b.items) && b.items.length) {
+        const items = b.items.filter(isPlainObject);
+        if (items.length) {
+          return {
+            hidden: b.hidden === true,
+            options: items.map(function (it) {
+              return { label: it.label, value: b.hidden === true || it.hidden === true ? null : it.value, hidden: b.hidden === true || it.hidden === true };
+            })
+          };
+        }
+      }
+    }
+    return { options: [], hidden: false };
+  }
+
+  function buildPredictionModel(ev, pblock, blocks) {
+    const fallback = collectFallbackOptions(blocks);
+    const rawBlockOpts = Array.isArray(pblock.options) ? pblock.options.filter(isPlainObject) : [];
+    const usingFallback = rawBlockOpts.length === 0;
+    const sourceOpts = usingFallback ? fallback.options : rawBlockOpts;
+    const blockHidden = pblock.hidden === true || (usingFallback && fallback.hidden === true);
+
+    const rawMissing = function (item) {
+      if (!isPlainObject(item)) return true;
+      return item.value === null || item.value === undefined || item.value === "";
+    };
+    const anyPresent = sourceOpts.some(function (item) { return !rawMissing(item); });
+    const globalHidden = blockHidden || (sourceOpts.length > 0 && !anyPresent);
+
+    const options = sourceOpts.map(function (item, idx) {
+      const fallbackLabel = fallback.options[idx] ? fallback.options[idx].label : undefined;
+      const label = labelText(item && item.label, labelText(fallbackLabel, "Option " + (idx + 1)));
+      const missing = rawMissing(item);
+      const hidden = globalHidden || (isPlainObject(item) && item.hidden === true) || missing;
+      const value = hidden ? 0 : numericValue(item.value);
+      return { label: label, value: value, hidden: hidden };
+    });
+
+    const hidden = globalHidden || (options.length > 0 && options.every(function (o) { return o.hidden; }));
+
+    let total = null;
+    if (!hidden) {
+      const totalRaw = finiteNumber(pblock.total);
+      if (totalRaw !== null && totalRaw > 0) {
+        total = totalRaw;
+      } else {
+        total = options.reduce(function (sum, o) { return sum + (o.hidden ? 0 : o.value); }, 0);
+      }
+    }
+
+    let status = "closed";
+    if (pblock.status === "open") status = "open";
+    else if (pblock.status === "closed") status = "closed";
+    else status = ev.state === "active" || ev.state === "paused" ? "open" : "closed";
+
+    const allowedReasons = ["resolved", "cancelled", "expired", "closed", "none"];
+    let closedReason = typeof pblock.closed_reason === "string" ? pblock.closed_reason.toLowerCase() : "";
+    if (allowedReasons.indexOf(closedReason) === -1) {
+      if (ev.state === "resolved") closedReason = "resolved";
+      else if (ev.state === "cancelled") closedReason = "cancelled";
+      else if (ev.state === "expired") closedReason = "expired";
+      else if (ev.state === "closed") closedReason = "closed";
+      else closedReason = "none";
+    }
+
+    const wiRaw = finiteNumber(pblock.winner_index);
+    const winnerIndex = wiRaw !== null && Math.floor(wiRaw) === wiRaw && wiRaw >= 0 && wiRaw < options.length ? wiRaw : -1;
+    if (closedReason === "none" && status === "closed" && ev.state === "resolved" && winnerIndex >= 0) {
+      closedReason = "resolved";
+    }
+    const resolvedWin = status === "closed" && winnerIndex >= 0 && closedReason === "resolved" &&
+      ev.state !== "cancelled" && ev.state !== "expired" && ev.state !== "error";
+
+    const fixedWager = pblock.fixed_wager === true;
+    const fixedAmount = finiteNumber(pblock.fixed_amount);
+    const minWager = finiteNumber(pblock.min_wager);
+    const maxWager = finiteNumber(pblock.max_wager);
+
+    const createdAtMs = finiteNumber(pblock.created_at_ms);
+    const voteSecs = finiteNumber(pblock.vote_secs);
+    const expireSecs = finiteNumber(pblock.expire_secs);
+    let voteEndsAtMs = finiteNumber(pblock.vote_ends_at_ms);
+    let expiresAtMs = finiteNumber(pblock.expires_at_ms);
+    if (voteEndsAtMs === null && createdAtMs !== null && voteSecs !== null && voteSecs >= 0) {
+      voteEndsAtMs = createdAtMs + voteSecs * 1000;
+    }
+    if (expiresAtMs === null) {
+      if (voteEndsAtMs !== null && expireSecs !== null && expireSecs >= 0) {
+        expiresAtMs = voteEndsAtMs + expireSecs * 1000;
+      } else if (createdAtMs !== null && voteSecs !== null && expireSecs !== null && voteSecs >= 0 && expireSecs >= 0) {
+        expiresAtMs = createdAtMs + (voteSecs + expireSecs) * 1000;
+      }
+    }
+
+    return {
+      options: options,
+      hidden: hidden,
+      total: total,
+      status: status,
+      closedReason: closedReason,
+      winnerIndex: winnerIndex,
+      resolvedWin: resolvedWin,
+      refunded: pblock.refunded === true,
+      open: status === "open" && (ev.state === "active" || ev.state === "paused"),
+      fixedWager: fixedWager,
+      fixedAmount: fixedAmount,
+      minWager: minWager,
+      maxWager: maxWager,
+      multi: pblock.multi === true,
+      doubleDown: pblock.double_down === true,
+      createdAtMs: createdAtMs,
+      voteSecs: voteSecs,
+      expireSecs: expireSecs,
+      voteEndsAtMs: voteEndsAtMs,
+      expiresAtMs: expiresAtMs
+    };
+  }
+
+  function predictionNote(model) {
+    if (model.resolvedWin && model.refunded) {
+      return { text: "No winning wagers — all wagers refunded", kind: "refund" };
+    }
+    if (model.closedReason === "cancelled" || model.closedReason === "expired") {
+      const base = model.closedReason === "cancelled" ? "Cancelled" : "Expired";
+      return { text: base + (model.refunded ? " — refunded" : ""), kind: "subdued" };
+    }
+    if (model.status === "closed" && !model.resolvedWin) {
+      if (model.closedReason === "resolved") {
+        return { text: "Closed", kind: "subdued" };
+      }
+      return { text: "Closed" + (model.refunded ? " — refunded" : ""), kind: "subdued" };
+    }
+    return null;
+  }
+
+  function buildPredictionMeta(model) {
+    const row = makeEl("div", "ew-pred-meta");
+
+    if (model.fixedWager && model.fixedAmount !== null && model.fixedAmount >= 0) {
+      row.appendChild(makeEl("span", "ew-chip ew-chip-accent", "Fixed wager: " + formatNumber(model.fixedAmount)));
+    } else if (model.minWager !== null && model.maxWager !== null) {
+      row.appendChild(makeEl("span", "ew-chip ew-chip-accent", "Wager min: " + formatNumber(model.minWager) + ", max: " + formatNumber(model.maxWager)));
+    } else if (model.minWager !== null) {
+      row.appendChild(makeEl("span", "ew-chip ew-chip-accent", "Wager min: " + formatNumber(model.minWager)));
+    }
+
+    if (model.multi) row.appendChild(makeEl("span", "ew-chip", "Multi"));
+    if (model.doubleDown) row.appendChild(makeEl("span", "ew-chip ew-chip-double", "2× DOUBLE DOWN"));
+    if (model.hidden) row.appendChild(makeEl("span", "ew-chip ew-chip-hidden", "Counts hidden"));
+    return row;
+  }
+
+  function buildPhaseTimer(model) {
+    if (!model) return null;
+    if (model.voteEndsAtMs === null && model.expiresAtMs === null) return null;
+    const wrap = makeEl("div", "ew-pred-phase");
+    wrap.dataset.open = model.open ? "1" : "0";
+    wrap.dataset.created = model.createdAtMs !== null ? String(model.createdAtMs) : "";
+    wrap.dataset.voteEnds = model.voteEndsAtMs !== null ? String(model.voteEndsAtMs) : "";
+    wrap.dataset.expires = model.expiresAtMs !== null ? String(model.expiresAtMs) : "";
+    wrap.dataset.voteSecs = model.voteSecs !== null ? String(model.voteSecs) : "";
+    wrap.dataset.expireSecs = model.expireSecs !== null ? String(model.expireSecs) : "";
+    const label = makeEl("span", "ew-pred-phase-label");
+    const ring = makeEl("span", "ew-phase-ring");
+    ring.style.setProperty("--ew-phase-p", "1");
+    ring.appendChild(makeEl("span", "ew-phase-time"));
+    wrap.appendChild(label);
+    wrap.appendChild(ring);
+    updatePhaseTimer(wrap, Date.now());
+    return wrap;
+  }
+
+  function resolvePhase(node, now) {
+    const open = node.dataset.open === "1";
+    const voteEnds = finiteNumber(node.dataset.voteEnds);
+    const expires = finiteNumber(node.dataset.expires);
+    const created = finiteNumber(node.dataset.created);
+    const voteSecs = finiteNumber(node.dataset.voteSecs);
+    const expireSecs = finiteNumber(node.dataset.expireSecs);
+    const closed = { phase: "closed", label: "closed", target: null, start: null, done: true };
+
+    if (!open) return closed;
+    if (voteEnds !== null && now < voteEnds) {
+      let start = created;
+      if (start === null && voteSecs !== null && voteSecs >= 0) start = voteEnds - voteSecs * 1000;
+      if (start === null || start >= voteEnds) {
+        const span = voteSecs !== null && voteSecs > 0 ? voteSecs * 1000 : Math.max(1000, 60 * 1000);
+        start = voteEnds - span;
+      }
+      return { phase: "vote", label: "voting ends in:", target: voteEnds, start: start };
+    }
+    if (expires !== null && now < expires) {
+      let start = voteEnds;
+      if (start === null || start >= expires) {
+        const span = expireSecs !== null && expireSecs > 0 ? expireSecs * 1000 : Math.max(1000, 60 * 1000);
+        start = expires - span;
+      }
+      return { phase: "expire", label: "prediction expires in:", target: expires, start: start };
+    }
+    if (expires !== null && now >= expires) {
+      return { phase: "expired", label: "expired", target: expires, start: expires, done: true };
+    }
+    if (voteEnds !== null && now >= voteEnds) {
+      return { phase: "closed", label: "voting closed", target: voteEnds, start: voteEnds, done: true };
+    }
+    return closed;
+  }
+
+  function updatePhaseTimer(node, now) {
+    const info = resolvePhase(node, now);
+    const labelEl = node.querySelector(".ew-pred-phase-label");
+    const timeEl = node.querySelector(".ew-phase-time");
+    const ringEl = node.querySelector(".ew-phase-ring");
+    node.dataset.phase = info.phase;
+    node.classList.toggle("is-done", !!info.done);
+    if (labelEl) labelEl.textContent = info.label;
+    let remainingMs = 0;
+    let progress = 0;
+    if (!info.done && info.target !== null) {
+      remainingMs = Math.max(0, info.target - now);
+      const duration = (info.start !== null && info.target > info.start)
+        ? (info.target - info.start)
+        : Math.max(1, remainingMs);
+      progress = Math.max(0, Math.min(1, remainingMs / duration));
+    }
+    if (timeEl) {
+      if (info.phase === "expired") timeEl.textContent = "0sec";
+      else if (info.done) timeEl.textContent = "—";
+      else timeEl.textContent = formatCoarseDuration(remainingMs / 1000);
+    }
+    if (ringEl) {
+      ringEl.style.setProperty("--ew-phase-p", progress.toFixed(3));
+      ringEl.classList.toggle("is-low", !info.done && progress <= 0.2);
+    }
+    node.classList.toggle("urgent", !info.done && remainingMs > 0 && remainingMs <= 10000);
+  }
+
+  function buildTotalVotes(model) {
+    const el = makeEl("div", "ew-pred-total" + (model.hidden ? " is-hidden" : ""));
+    el.textContent = "Total votes: " + (model.hidden ? "?" : formatNumber(model.total !== null ? model.total : 0));
+    return el;
+  }
+
+  function leaderFlags(model) {
+    const n = model.options.length;
+    const flags = new Array(n).fill(false);
+    if (model.resolvedWin) {
+      if (model.winnerIndex >= 0 && model.winnerIndex < n) flags[model.winnerIndex] = true;
+      return flags;
+    }
+    if (model.hidden || !(model.total > 0)) return flags;
+    let max = 0;
+    model.options.forEach(function (o) {
+      if (!o.hidden && o.value > max) max = o.value;
+    });
+    if (max <= 0) return flags;
+    model.options.forEach(function (o, i) {
+      if (!o.hidden && o.value === max) flags[i] = true;
+    });
+    return flags;
+  }
+
+  function renderPredictionTwo(model) {
+    const hud = makeEl("div", "ew-pred ew-pred-2");
+    const flags = leaderFlags(model);
+    const arena = makeEl("div", "ew-pred-arena");
+    const total = model.total;
+    const empty = !model.hidden && !(total > 0);
+
+    function contender(opt, idx, side) {
+      const isWinner = model.resolvedWin && idx === model.winnerIndex;
+      const isLoser = model.resolvedWin && !isWinner;
+      const isLeader = flags[idx];
+      const hidden = model.hidden || opt.hidden;
+      const pct = hidden ? "?" : formatPercent(opt.value, total);
+
+      const el = makeEl("div", "ew-contender ew-contender-" + side + " ew-opt-" + idx);
+      if (isLeader) el.classList.add("leader");
+      if (isWinner) el.classList.add("winner");
+      if (isLoser) el.classList.add("loser");
+      if (hidden) el.classList.add("mystery");
+      if (empty) el.classList.add("is-empty");
+
+      const hint = makeEl("span", "ew-vote-hint");
+      hint.appendChild(makeEl("code", "ew-vote-hint-code", "!vote " + opt.label));
+      el.appendChild(hint);
+
+      const top = makeEl("div", "ew-contender-top");
+      if (isWinner) top.appendChild(makeEl("span", "ew-crown", "♛"));
+      top.appendChild(makeEl("span", "ew-contender-label", opt.label));
+      if (isWinner) top.appendChild(makeEl("span", "ew-win-badge", "Winner"));
+      el.appendChild(top);
+
+      const nums = makeEl("div", "ew-contender-nums");
+      nums.appendChild(makeEl("span", "ew-contender-value", hidden ? "?" : formatNumber(opt.value)));
+      nums.appendChild(makeEl("span", "ew-contender-pct", pct));
+      el.appendChild(nums);
+      return el;
+    }
+
+    arena.appendChild(contender(model.options[0], 0, "left"));
+    const vs = makeEl("div", "ew-vs");
+    vs.appendChild(makeEl("span", "ew-vs-text", "VS"));
+    arena.appendChild(vs);
+    arena.appendChild(contender(model.options[1], 1, "right"));
+    hud.appendChild(arena);
+
+    const bar = makeEl("div", "ew-pred-split");
+    if (model.hidden) bar.classList.add("mystery");
+    if (empty) bar.classList.add("is-empty");
+    for (let i = 0; i < 2; i++) {
+      const opt = model.options[i];
+      const seg = makeEl("div", "ew-pred-split-seg ew-opt-" + i);
+      seg.style.setProperty("--ew-delay", (i * 0.1) + "s");
+      let pct;
+      if (model.hidden) pct = 50;
+      else if (total > 0 && !opt.hidden) pct = Math.max(0, Math.min(100, (opt.value / total) * 100));
+      else pct = 50;
+      seg.style.width = pct + "%";
+      const isWinner = model.resolvedWin && i === model.winnerIndex;
+      if (isWinner) seg.classList.add("winner");
+      if (model.resolvedWin && !isWinner) seg.classList.add("loser");
+      if (model.hidden || opt.hidden || empty) {
+        seg.classList.add("neutral");
+        seg.appendChild(makeEl("span", "ew-pred-mystery", model.hidden || opt.hidden ? "?" : ""));
+      }
+      bar.appendChild(seg);
+    }
+    const splitWrap = makeEl("div", "ew-pred-split-wrap");
+    splitWrap.appendChild(bar);
+    splitWrap.appendChild(makeEl("span", "ew-pred-split-vs", "VS"));
+    hud.appendChild(splitWrap);
+    hud.appendChild(buildTotalVotes(model));
+    return hud;
+  }
+
+  function renderPredictionMulti(model) {
+    const hud = makeEl("div", "ew-pred ew-pred-multi");
+    const flags = leaderFlags(model);
+    const ranked = model.options.map(function (opt, idx) {
+      return { opt: opt, idx: idx, value: opt.hidden ? 0 : opt.value };
+    });
+    if (!model.hidden) {
+      ranked.sort(function (a, b) {
+        if (b.value !== a.value) return b.value - a.value;
+        return a.idx - b.idx;
+      });
+    }
+    let maxVal = 0;
+    if (!model.hidden) {
+      ranked.forEach(function (e) { if (e.value > maxVal) maxVal = e.value; });
+    }
+    const race = makeEl("div", "ew-pred-race");
+    const equalWidth = model.options.length > 0 ? (100 / model.options.length) : 0;
+    ranked.forEach(function (entry, pos) {
+      const idx = entry.idx;
+      const isWinner = model.resolvedWin && idx === model.winnerIndex;
+      const isLoser = model.resolvedWin && !isWinner;
+      const hidden = model.hidden || entry.opt.hidden;
+      const row = makeEl("div", "ew-pred-row ew-opt-" + (idx % 6));
+      row.style.setProperty("--ew-delay", (pos * 0.07) + "s");
+      if (flags[idx]) row.classList.add("leader");
+      if (isWinner) row.classList.add("winner");
+      if (isLoser) row.classList.add("loser");
+      if (hidden) row.classList.add("mystery");
+
+      const rank = makeEl("span", "ew-pred-rank medal-" + (pos + 1), String(pos + 1));
+      row.appendChild(rank);
+
+      const labelWrap = makeEl("span", "ew-pred-row-label-wrap");
+      if (isWinner) labelWrap.appendChild(makeEl("span", "ew-crown", "♛"));
+      labelWrap.appendChild(makeEl("span", "ew-pred-row-label", entry.opt.label));
+      if (isWinner) labelWrap.appendChild(makeEl("span", "ew-win-badge", "Winner"));
+      row.appendChild(labelWrap);
+
+      const track = makeEl("div", "ew-pred-track");
+      const fill = makeEl("div", "ew-pred-fill");
+      if (hidden) {
+        fill.style.width = equalWidth + "%";
+        fill.classList.add("neutral");
+      } else {
+        const widthPct = maxVal > 0 ? Math.max(0, Math.min(100, (entry.value / maxVal) * 100)) : 0;
+        fill.style.width = widthPct + "%";
+      }
+      track.appendChild(fill);
+      row.appendChild(track);
+
+      const vals = makeEl("span", "ew-pred-row-value");
+      vals.appendChild(makeEl("span", "ew-pred-row-count", hidden ? "?" : formatNumber(entry.opt.value)));
+      vals.appendChild(makeEl("span", "ew-pred-row-pct", hidden ? "?" : formatPercent(entry.opt.value, model.total)));
+      row.appendChild(vals);
+      race.appendChild(row);
+    });
+    hud.appendChild(race);
+    hud.appendChild(buildTotalVotes(model));
+    return hud;
+  }
+
+  function renderPredictionHud(ev, model) {
+    if (!model) return null;
+    const wrap = makeEl("div", "ew-block ew-prediction");
+    if (model.hidden) wrap.classList.add("is-hidden");
+    if (model.resolvedWin) wrap.classList.add("is-resolved");
+
+    const phase = buildPhaseTimer(model);
+    if (phase) wrap.appendChild(phase);
+
+    if (!model.options.length) {
+      wrap.appendChild(makeEl("div", "ew-pred-note subdued", "No options"));
+      wrap.appendChild(buildPredictionMeta(model));
+      return wrap;
+    }
+
+    if (model.options.length === 2) wrap.appendChild(renderPredictionTwo(model));
+    else wrap.appendChild(renderPredictionMulti(model));
+
+    wrap.appendChild(buildPredictionMeta(model));
+
+    const note = predictionNote(model);
+    if (note) {
+      const noteEl = makeEl("div", "ew-pred-note " + note.kind, note.text);
+      wrap.appendChild(noteEl);
+    }
+    return wrap;
+  }
+
+  /* ── Celebration effects ───────────────────────────────────────── */
+
+  const reduceMotionQuery = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+  const celebratedKeys = new Set();
+  const cardEffects = new Map();
+
+  function prefersReducedMotion() {
+    return !!(reduceMotionQuery && reduceMotionQuery.matches);
+  }
+
+  function stopCardEffects(card) {
+    if (!card) return;
+    const eff = cardEffects.get(card);
+    if (!eff) return;
+    if (eff.raf) window.cancelAnimationFrame(eff.raf);
+    if (eff.canvas && eff.canvas.parentNode) eff.canvas.parentNode.removeChild(eff.canvas);
+    cardEffects.delete(card);
+  }
+
+  function resolveCssColor(el, varName, fallback) {
+    const probe = document.createElement("span");
+    probe.style.display = "none";
+    probe.style.color = "var(" + varName + ", " + fallback + ")";
+    el.appendChild(probe);
+    const color = window.getComputedStyle(probe).color;
+    probe.remove();
+    return color || fallback;
+  }
+
+  function startConfetti(card) {
+    if (!card || !card.isConnected) return;
+    const rect = card.getBoundingClientRect();
+    const w = Math.max(1, Math.round(rect.width));
+    const h = Math.max(1, Math.round(rect.height));
+    if (!w || !h) return;
+    const canvas = document.createElement("canvas");
+    canvas.className = "ew-confetti";
+    canvas.setAttribute("aria-hidden", "true");
+    card.appendChild(canvas);
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    canvas.width = Math.max(1, Math.round(w * dpr));
+    canvas.height = Math.max(1, Math.round(h * dpr));
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      canvas.remove();
+      return;
+    }
+    ctx.scale(dpr, dpr);
+
+    const palette = [
+      resolveCssColor(card, "--ck-accent", "#60a5fa"),
+      resolveCssColor(card, "--ck-accent-2", "#f87171"),
+      resolveCssColor(card, "--ck-donation-bg", "#fbbf24"),
+      resolveCssColor(card, "--ck-rank-bg", "#34d399"),
+      resolveCssColor(card, "--ck-flag-key", "#60a5fa")
+    ];
+    const particles = [];
+    const count = 54;
+    for (let i = 0; i < count; i++) {
+      particles.push({
+        x: w * (0.18 + Math.random() * 0.64),
+        y: h * (0.08 + Math.random() * 0.22),
+        vx: (Math.random() - 0.5) * 4.4,
+        vy: -(1.2 + Math.random() * 3.2),
+        size: 2.4 + Math.random() * 3.4,
+        rot: Math.random() * Math.PI * 2,
+        vr: (Math.random() - 0.5) * 0.32,
+        color: palette[i % palette.length],
+        shape: i % 3,
+        ttl: 900 + Math.random() * 900,
+        age: 0
+      });
+    }
+
+    const effect = { raf: 0, canvas: canvas };
+    cardEffects.set(card, effect);
+    let lastTs = 0;
+    let elapsed = 0;
+    const duration = 2000;
+
+    function frame(ts) {
+      if (cardEffects.get(card) !== effect) return;
+      if (!card.isConnected) {
+        stopCardEffects(card);
+        return;
+      }
+      if (!lastTs) lastTs = ts;
+      const dt = Math.min(48, ts - lastTs);
+      lastTs = ts;
+      elapsed += dt;
+      const step = dt / 16.67;
+      ctx.clearRect(0, 0, w, h);
+      for (let i = 0; i < particles.length; i++) {
+        const p = particles[i];
+        p.age += dt;
+        if (p.age >= p.ttl) continue;
+        p.vy += 0.14 * step;
+        p.vx *= 0.995;
+        p.x += p.vx * step;
+        p.y += p.vy * step;
+        p.rot += p.vr * step;
+        const alpha = Math.max(0, 1 - p.age / p.ttl);
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.rot);
+        ctx.fillStyle = p.color;
+        if (p.shape === 0) {
+          ctx.fillRect(-p.size, -p.size * 0.45, p.size * 2, p.size * 0.9);
+        } else if (p.shape === 1) {
+          ctx.beginPath();
+          ctx.arc(0, 0, p.size * 0.7, 0, Math.PI * 2);
+          ctx.fill();
+        } else {
+          ctx.beginPath();
+          ctx.moveTo(0, -p.size);
+          ctx.lineTo(p.size, p.size);
+          ctx.lineTo(-p.size, p.size);
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+      if (elapsed >= duration) {
+        stopCardEffects(card);
+        return;
+      }
+      effect.raf = window.requestAnimationFrame(frame);
+    }
+    effect.raf = window.requestAnimationFrame(frame);
+  }
+
+  function maybeCelebrate(card, ev, model) {
+    if (!model || !model.resolvedWin || !ev) return;
+    if (prefersReducedMotion()) return;
+    const sig = [ev.source, ev.event_id, ev.revision, model.winnerIndex, "resolved"].join("\u0000");
+    if (celebratedKeys.has(sig)) return;
+    if (celebratedKeys.size > 400) celebratedKeys.clear();
+    celebratedKeys.add(sig);
+    startConfetti(card);
+  }
+
+  function startCardEffects(card) {
+    const info = card && card._ewCelebration;
+    if (!info) return;
+    maybeCelebrate(card, info.ev, info.model);
+  }
+
+  /* ── Card rendering ────────────────────────────────────────────── */
+
+  function buildTitle(text, className) {
+    const h2 = makeEl("h2", className);
+    const words = String(text).split(/\s+/).filter(Boolean);
+    words.forEach(function (word, i) {
+      const span = makeEl("span", "ew-title-word", word);
+      span.style.setProperty("--ew-word-i", String(i));
+      h2.appendChild(span);
+      if (i < words.length - 1) h2.appendChild(document.createTextNode(" "));
+    });
+    return h2;
+  }
+
+  function buildCard(ev, index, total) {
+    const state = STATES.indexOf(ev.state) !== -1 ? ev.state : "error";
+    const blocks = Array.isArray(ev.blocks) ? ev.blocks : [];
+    let predictionBlock = null;
+    for (let i = 0; i < blocks.length; i++) {
+      if (isPlainObject(blocks[i]) && blocks[i].type === "prediction") {
+        predictionBlock = blocks[i];
+        break;
+      }
+    }
+    const isPrediction = !!predictionBlock || ev.source === "predictions";
+    const predModel = predictionBlock ? buildPredictionModel(ev, predictionBlock, blocks) : null;
+
+    const cardClass = "ew-card state-" + state +
+      (isPrediction ? " ew-prediction-card" : "") +
+      (predictionBlock ? " ew-has-prediction-hud" : "");
+    const card = makeEl("article", cardClass);
+    card.dataset.state = state;
+    card.dataset.eventKey = ev.source + ":" + ev.event_id;
+    const seed = hashString(card.dataset.eventKey);
+    card.dataset.msgShape = String(seed % 40);
+    card.dataset.userShape = String((seed >>> 8) % 8);
+    card.dataset.headColor = String((seed >>> 16) % 2);
+    card.dataset.pattern = String((seed >>> 24) % 8);
+    if (Number.isFinite(index) && Number.isFinite(total) && total > 0) {
+      card.appendChild(makeEl("span", "ew-scene-count", index + "/" + total));
+    }
+
+    const head = makeEl("header", "ew-head");
+    if (isPrediction) {
+      const left = makeEl("div", "ew-head-left");
+      const ribbon = makeEl("span", "ew-pred-ribbon");
+      ribbon.appendChild(makeEl("span", "ew-pred-ribbon-dot"));
+      ribbon.appendChild(makeEl("span", "ew-pred-ribbon-text", "PREDICTION"));
+      left.appendChild(ribbon);
+      const isLive = predModel ? predModel.open : state === "active";
+      const live = makeEl("span", "ew-pred-live" + (isLive ? "" : " closed"), isLive ? "Live" : "Closed");
+      left.appendChild(live);
+      head.appendChild(left);
+    } else if (ev.source) {
+      head.appendChild(makeEl("span", "ew-source", ev.source));
+    }
+    const stateLabel = makeEl("span", "ew-state", state);
+    head.appendChild(stateLabel);
+    card.appendChild(head);
+
+    const body = makeEl("div", "ew-body");
+    const titleText = ev.title && String(ev.title).trim()
+      ? ev.title
+      : (isPrediction ? "Prediction" : "");
+    if (titleText) {
+      const titleClass = "ew-title" + (isPrediction ? " ew-pred-title" : "") +
+        (ev.title && String(ev.title).trim() ? "" : " is-fallback");
+      body.appendChild(buildTitle(titleText, titleClass));
+    }
+
+    if (!isPrediction && ev.markdown && ev.markdown.trim()) {
+      const md = makeEl("div", "ew-markdown");
+      md.innerHTML = renderMarkdown(ev.markdown);
+      body.appendChild(md);
+    }
+
+    const blockNodes = [];
+    if (predictionBlock) {
+      const hud = renderPredictionHud(ev, predModel);
+      if (hud) blockNodes.push(hud);
+      blocks.forEach(function (block) {
+        if (!isPlainObject(block)) return;
+        if (block.type === "prediction" || block.type === "bar" || block.type === "bar_list") return;
+        const node = renderBlock(block);
+        if (node) blockNodes.push(node);
+      });
+    } else {
+      blocks.forEach(function (block) {
+        const node = renderBlock(block);
+        if (node) blockNodes.push(node);
+      });
+    }
+    if (blockNodes.length) {
+      const blocksEl = makeEl("div", "ew-blocks" + (predictionBlock ? " ew-blocks-prediction" : ""));
+      blockNodes.forEach(function (n) { blocksEl.appendChild(n); });
+      body.appendChild(blocksEl);
+    }
+    card.appendChild(body);
+
+    if (predModel && predModel.resolvedWin) {
+      card._ewCelebration = { ev: ev, model: predModel };
+    } else {
+      card._ewCelebration = null;
+    }
+    return card;
+  }
+
+  function showCard(ev, animate, index, total) {
+    if (!ev) return;
+    const next = buildCard(ev, index, total);
+    if (animate && currentCard) {
+      const old = currentCard;
+      stopCardEffects(old);
+      old.classList.add("leaving");
+      next.classList.add("entering");
+      host.appendChild(next);
+      // Force layout so the entering transition runs.
+      void next.offsetWidth;
+      next.classList.remove("entering");
+      currentCard = next;
+      startCardEffects(next);
+      window.setTimeout(function () {
+        stopCardEffects(old);
+        if (old.parentNode) old.parentNode.removeChild(old);
+      }, 320);
+    } else if (animate) {
+      if (currentCard) stopCardEffects(currentCard);
+      next.classList.add("entering");
+      host.replaceChildren(next);
+      void next.offsetWidth;
+      next.classList.remove("entering");
+      currentCard = next;
+      startCardEffects(next);
+    } else {
+      if (currentCard) stopCardEffects(currentCard);
+      host.replaceChildren(next);
+      currentCard = next;
+      startCardEffects(next);
+    }
+  }
+
+  function clearCard() {
+    if (!currentCard) return;
+    const old = currentCard;
+    stopCardEffects(old);
+    old.classList.add("leaving");
+    currentCard = null;
+    currentKey = null;
+    renderedSig = null;
+    currentCounter = "";
+    window.setTimeout(function () {
+      if (old.parentNode) old.parentNode.removeChild(old);
+      if (!currentCard) host.replaceChildren();
+    }, 320);
+  }
+
+  function orderedEvents(now) {
+    const list = [];
+    eventMap.forEach(function (ev) {
+      if (now - ev.received_at_ms <= staleMs) list.push(ev);
+    });
+    list.sort(function (a, b) {
+      if (b.priority !== a.priority) return b.priority - a.priority;
+      if (b.received_at_ms !== a.received_at_ms) return b.received_at_ms - a.received_at_ms;
+      if (a.source !== b.source) return a.source < b.source ? -1 : 1;
+      return a.event_id < b.event_id ? -1 : (a.event_id > b.event_id ? 1 : 0);
+    });
+    return list.slice(0, config.max_events);
+  }
+
+  function findIndexByKey(list, key) {
+    for (let i = 0; i < list.length; i++) {
+      if (keyOf(list[i]) === key) return i;
+    }
+    return -1;
+  }
+
+  function maintain(forceAdvance) {
+    const now = Date.now();
+    const list = orderedEvents(now);
+    if (!list.length) {
+      if (currentKey !== null || currentCard) clearCard();
+      currentKey = null;
+      renderedSig = null;
+      currentCounter = "";
+      return;
+    }
+
+    let idx = currentKey ? findIndexByKey(list, currentKey) : -1;
+    let switchTo = false;
+
+    if (idx === -1) {
+      idx = 0;
+      switchTo = true;
+    } else if (forceAdvance && list.length > 1) {
+      idx = (idx + 1) % list.length;
+      switchTo = true;
+    } else if (list.length > 1 && now - lastSwitchAt >= cycleMs) {
+      idx = (idx + 1) % list.length;
+      switchTo = true;
+    }
+
+    const ev = list[idx];
+    const key = keyOf(ev);
+    const sig = eventSignature(ev);
+    const counter = (idx + 1) + "/" + list.length;
+
+    if (switchTo) {
+      currentKey = key;
+      renderedSig = sig;
+      currentCounter = counter;
+      lastSwitchAt = now;
+      showCard(ev, true, idx + 1, list.length);
+    } else if (renderedSig !== sig || currentCounter !== counter) {
+      currentKey = key;
+      renderedSig = sig;
+      currentCounter = counter;
+      showCard(ev, false, idx + 1, list.length);
+    }
+  }
+
+  function pruneStale() {
+    const now = Date.now();
+    let changed = false;
+    eventMap.forEach(function (ev, key) {
+      if (now - ev.received_at_ms > staleMs) {
+        eventMap.delete(key);
+        changed = true;
+      }
+    });
+    return changed;
+  }
+
+  function updateCountdowns() {
+    if (!currentCard) return;
+    const now = Date.now();
+    const nodes = currentCard.querySelectorAll(".ew-countdown-time[data-ends]");
+    nodes.forEach(function (node) {
+      const ends = Number(node.dataset.ends);
+      if (!isFinite(ends)) return;
+      applyTimerNode(node, ends, now);
+    });
+    const phases = currentCard.querySelectorAll(".ew-pred-phase");
+    phases.forEach(function (node) {
+      updatePhaseTimer(node, now);
+    });
+  }
+
+  /* ── Wire frames ───────────────────────────────────────────────── */
+
+  function applyEventFrame(ev) {
+    if (!ev || typeof ev !== "object") return;
+    if (typeof ev.event_id !== "string" || typeof ev.source !== "string") return;
+    if (!ev.event_id.trim() || !ev.source.trim()) return;
+    const key = keyOf(ev);
+    if (ev.removed) {
+      eventMap.delete(key);
+      maintain(false);
+      return;
+    }
+    const existing = eventMap.get(key);
+    if (existing && existing.source_instance_uuid7 === ev.source_instance_uuid7) {
+      if (Number(ev.revision) < existing.revision) return;
+    }
+    eventMap.set(key, normalizeEvent(ev));
+    maintain(false);
+  }
+
+  function handleFrame(frame) {
+    if (!frame || typeof frame !== "object") return;
+    switch (frame.type) {
+      case "hello":
+        applyConfig(frame.config);
+        maintain(false);
+        break;
+      case "events": {
+        const list = Array.isArray(frame.events) ? frame.events : [];
+        eventMap.clear();
+        list.forEach(function (ev) {
+          if (ev && typeof ev === "object" && typeof ev.event_id === "string" && typeof ev.source === "string") {
+            if (!ev.removed) eventMap.set(keyOf(ev), normalizeEvent(ev));
+          }
+        });
+        maintain(false);
+        break;
+      }
+      case "event":
+        applyEventFrame(frame.event);
+        break;
+      case "event_remove":
+        if (typeof frame.source === "string" && typeof frame.event_id === "string") {
+          eventMap.delete(frame.source + "\u0000" + frame.event_id);
+          maintain(false);
+        }
+        break;
+      case "status":
+        setStatus(!!frame.connected, frame.detail || "");
+        break;
+      default:
+        break;
+    }
+  }
+
+  /* ── Timers ────────────────────────────────────────────────────── */
+
+  window.setInterval(function () {
+    updateCountdowns();
+  }, 250);
+
+  window.setInterval(function () {
+    const pruned = pruneStale();
+    if (pruned) maintain(false);
+    else maintain(false);
+  }, 1000);
+
+  /* ── WebSocket ─────────────────────────────────────────────────── */
+
+  function connect() {
+    try {
+      ws = new WebSocket(WS_URL);
+    } catch (e) {
+      scheduleReconnect();
+      return;
+    }
+    ws.onopen = function () {
+      reconnectDelay = 500;
+      setStatus(true, "connected");
+    };
+    ws.onmessage = function (event) {
+      try {
+        handleFrame(JSON.parse(event.data));
+      } catch (e) { /* ignore malformed frames */ }
+    };
+    ws.onclose = function () {
+      setStatus(false, "disconnected");
+      scheduleReconnect();
+    };
+    ws.onerror = function () {
+      try { ws.close(); } catch (e) { /* ignore */ }
+    };
+  }
+
+  function scheduleReconnect() {
+    if (reconnectTimer) return;
+    reconnectTimer = window.setTimeout(function () {
+      reconnectTimer = null;
+      reconnectDelay = Math.min(reconnectDelay * 2, 10000);
+      connect();
+    }, reconnectDelay);
+  }
+
+  applyConfig(config);
+  connect();
+})();
+</script>
+</body>
+</html>
